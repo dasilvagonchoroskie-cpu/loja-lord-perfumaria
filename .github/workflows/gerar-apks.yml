@@ -1,0 +1,124 @@
+# Gera os dois apps Android da Lord Perfumaria a partir do site:
+#   - lord-perfumaria-loja.apk  -> app dos clientes (abre o index.html)
+#   - lord-perfumaria-admin.apk -> app do administrador (abre o admin.html)
+#
+# Como usar: aba "Actions" > "Gerar APKs" > "Run workflow".
+# Quando terminar (uns 10 minutos), os APKs aparecem em "Releases",
+# na pagina principal do repositorio.
+#
+# Este arquivo vai em: .github/workflows/gerar-apks.yml
+
+name: Gerar APKs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Atencao: o app_id e permanente depois de publicado na Play Store.
+          # Se a loja tiver dominio proprio, troque antes de publicar.
+          - app: loja
+            app_id: br.com.lordperfumaria.loja
+            app_name: Lord Perfumaria
+          - app: admin
+            app_id: br.com.lordperfumaria.admin
+            app_name: Lord Admin
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Montar a pasta do app
+        run: |
+          BUILD="$RUNNER_TEMP/build"
+          mkdir -p "$BUILD/www"
+          rsync -a --exclude='.git' --exclude='.github' ./ "$BUILD/www/"
+          if [ "${{ matrix.app }}" = "admin" ]; then
+            # o app do admin abre direto no painel
+            cp "$BUILD/www/admin.html" "$BUILD/www/index.html"
+          else
+            # o app da loja nao leva os arquivos do admin
+            rm -f "$BUILD/www/admin.html" "$BUILD/www/admin.js" "$BUILD/www/manifest-admin.json"
+          fi
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
+
+      - name: Criar o projeto Android (Capacitor)
+        run: |
+          cd "$BUILD"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          cat > capacitor.config.json <<EOF
+          {
+            "appId": "${{ matrix.app_id }}",
+            "appName": "${{ matrix.app_name }}",
+            "webDir": "www"
+          }
+          EOF
+          npx cap add android
+          npx cap sync android
+          # numero da versao sobe a cada build
+          sed -i "s/versionCode 1$/versionCode ${{ github.run_number }}/" android/app/build.gradle
+
+      - name: Aplicar o icone da loja
+        continue-on-error: true
+        run: |
+          IM=$(command -v magick || command -v convert)
+          RES="$BUILD/android/app/src/main/res"
+          for spec in mdpi:48:108 hdpi:72:162 xhdpi:96:216 xxhdpi:144:324 xxxhdpi:192:432; do
+            IFS=: read -r dens small big <<< "$spec"
+            inner=$(( big * 60 / 100 ))
+            $IM icon-512.png -resize "${small}x${small}" "$RES/mipmap-$dens/ic_launcher.png"
+            cp "$RES/mipmap-$dens/ic_launcher.png" "$RES/mipmap-$dens/ic_launcher_round.png"
+            $IM icon-512.png -resize "${inner}x${inner}" -background none -gravity center -extent "${big}x${big}" "$RES/mipmap-$dens/ic_launcher_foreground.png"
+          done
+          sed -i 's/#FFFFFF/#14100D/I' "$RES/values/ic_launcher_background.xml"
+
+      - name: Compilar o APK
+        run: |
+          cd "$BUILD/android"
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/lord-perfumaria-${{ matrix.app }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.app }}
+          path: lord-perfumaria-${{ matrix.app }}.apk
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: apk-*
+          merge-multiple: true
+          path: apks
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apks-${{ github.run_number }}
+          name: APKs - build ${{ github.run_number }}
+          body: |
+            - lord-perfumaria-loja.apk: app dos clientes
+            - lord-perfumaria-admin.apk: app do administrador
+
+            Versao de teste (assinatura de debug). Ao instalar uma versao nova, desinstale a anterior antes.
+          files: apks/*.apk
